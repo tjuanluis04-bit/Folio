@@ -9,6 +9,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
 import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
+import androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia
+import androidx.compose.foundation.clickable
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.activity.viewModels
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -37,6 +41,9 @@ private fun icon(d: String) = ImageVector.Builder(defaultWidth = 24.dp, defaultH
     .build()
 
 private object Ico {
+    val more = icon("M12 5v14M5 12h14")
+    val eye = icon("M2 12c5-9 15-9 20 0c-5 9-15 9-20 0zM12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6z")
+    val tune = icon("M4 7h10M18 7h2M4 17h2M10 17h10M14 5v4M6 15v4")
     val chapter = icon("M6 3h12v18l-6-4-6 4z")
     val text = icon("M4 6h16M4 12h16M4 18h10")
     val image = icon("M3 5h18v14H3zM3 17l5-5 4 4 3-3 6 6M15 9h.01")
@@ -98,6 +105,21 @@ private fun Editor(vm: Vm) {
         }
     }
 
+    var settings by remember { mutableStateOf(false) }
+    var preview by remember { mutableStateOf(false) }
+    if (settings) SettingsDialog(d.style, { st -> vm.edit { it.copy(style = st) } }) { settings = false }
+    if (preview) Preview(d) { preview = false }
+
+    var format by remember { mutableStateOf<Marker?>(null) }
+    var zoom by remember { mutableStateOf<String?>(null) }
+    var confirmNew by remember { mutableStateOf(false) }
+    val pickAlbum = rememberLauncherForActivityResult(PickMultipleVisualMedia(30)) { vm.addAlbum(it) { preview = true } }
+    zoom?.let { name -> PhotoViewer(name) { zoom = null } }
+    if (confirmNew) AlertDialog(onDismissRequest = { confirmNew = false },
+        title = { Text("¿Nuevo libro?") }, text = { Text("Se cierra el libro actual. Expórtalo antes si lo quieres.") },
+        confirmButton = { TextButton({ vm.reset(); confirmNew = false }) { Text("Crear") } },
+        dismissButton = { TextButton({ confirmNew = false }) { Text("Cancelar") } })
+
     Scaffold(
         modifier = Modifier.imePadding(),
         snackbarHost = { SnackbarHost(snack) },
@@ -106,18 +128,28 @@ private fun Editor(vm: Vm) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Folio", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium,
                         fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold)
-                    Button({ pdf.launch("$file.pdf") }, enabled = !vm.busy) { Icon(Ico.pdf, null); Text(" PDF") }
-                    Button({ epub.launch("$file.epub") }, enabled = !vm.busy) { Icon(Ico.epub, null); Text(" EPUB") }
+                    IconButton({ settings = true }) { Icon(Ico.tune, "Formato") }
+                    IconButton({ preview = true }) { Icon(Ico.eye, "Vista previa") }
+                    Menu(listOf("PDF" to { pdf.launch("$file.pdf") }, "EPUB" to { epub.launch("$file.epub") })) { open ->
+                        Button(open, enabled = !vm.busy) { Icon(Ico.pdf, null); Text(" Exportar") }
+                    }
                 }
                 if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             }
         },
         bottomBar = {
             Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
+                val mark = format
+                if (mark != null) FormatBar(mark)
+                else
                 Row(Modifier.navigationBarsPadding().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Tool(Ico.chapter, "Capítulo", Modifier.weight(1f)) { vm.add(Kind.CHAPTER) }
                     Tool(Ico.text, "Texto", Modifier.weight(1f)) { vm.add(Kind.TEXT) }
                     Tool(Ico.image, "Imagen", Modifier.weight(1f)) { pickImage.launch(onlyImages) }
+                    Menu(listOf(Kind.SUBTITLE, Kind.QUOTE, Kind.TABLE, Kind.SEPARATOR, Kind.BREAK)
+                        .map { k -> k.label to { vm.add(k) } } + ("Álbum de fotos" to { pickAlbum.launch(onlyImages) }), Modifier.weight(1f)) { open ->
+                        Tool(Ico.more, "Más", Modifier.fillMaxWidth(), open)
+                    }
                 }
             }
         }
@@ -129,9 +161,12 @@ private fun Editor(vm: Vm) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Field(d.title, "Título del libro") { v -> vm.edit { it.copy(title = v) } }
                         Field(d.author, "Autor") { v -> vm.edit { it.copy(author = v) } }
-                        if (d.cover.isNotEmpty()) Picture(d.cover)
-                        OutlinedButton({ pickCover.launch(onlyImages) }) {
-                            Text(if (d.cover.isEmpty()) "Añadir portada" else "Cambiar portada")
+                        if (d.cover.isNotEmpty()) Picture(d.cover) { zoom = d.cover }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            OutlinedButton({ pickCover.launch(onlyImages) }) { Text(if (d.cover.isEmpty()) "Añadir portada" else "Cambiar") }
+                            if (d.cover.isNotEmpty()) TextButton({ vm.edit { it.copy(cover = "") } }) { Text("Quitar") }
+                            Spacer(Modifier.weight(1f))
+                            TextButton({ confirmNew = true }) { Text("Nuevo libro") }
                         }
                     }
                 }
@@ -141,11 +176,21 @@ private fun Editor(vm: Vm) {
                 Card(Modifier.fillMaxWidth().animateItem()) {
                     Column(Modifier.padding(12.dp)) {
                         when (b.kind) {
-                            Kind.CHAPTER -> Field(b.value, "Título del capítulo") { vm.update(b.id, it) }
-                            Kind.TEXT -> Field(b.value, "Texto", lines = 4) { vm.update(b.id, it) }
-                            Kind.IMAGE -> Picture(b.value)
+                            Kind.CHAPTER, Kind.SUBTITLE -> Field(b.value, b.kind.label) { vm.update(b.id, it) }
+                            Kind.TEXT, Kind.QUOTE -> RichField(b.value, b.kind.label, { format = it }) { vm.update(b.id, it) }
+                            Kind.TABLE -> Field(b.value, b.kind.label, 3, "Una fila por línea, celdas separadas por |") { vm.update(b.id, it) }
+                            Kind.IMAGE -> {
+                                Picture(b.value) { zoom = b.value }
+                                ImageOptions(b) { vm.replace(it) }
+                            }
+                            Kind.SEPARATOR, Kind.BREAK -> Text(b.kind.label, Modifier.padding(8.dp))
                         }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            val texts = listOf(Kind.TEXT, Kind.QUOTE, Kind.SUBTITLE, Kind.CHAPTER)
+                            if (b.kind in texts) Menu(texts.map { k -> k.label to { format = null; vm.replace(b.copy(kind = k)) } }) { open ->
+                                TextButton(open) { Text("${b.kind.label} ▾") }
+                            }
+                            Spacer(Modifier.weight(1f))
                             IconButton({ vm.move(i, -1) }, enabled = i > 0) { Icon(Ico.up, "Subir") }
                             IconButton({ vm.move(i, 1) }, enabled = i < d.blocks.lastIndex) { Icon(Ico.down, "Bajar") }
                             IconButton({ delete(i, b) }) { Icon(Ico.trash, "Eliminar") }
@@ -159,24 +204,30 @@ private fun Editor(vm: Vm) {
 
 @Composable
 private fun Tool(icon: ImageVector, label: String, modifier: Modifier, onClick: () -> Unit) {
-    FilledTonalButton(onClick, modifier, contentPadding = PaddingValues(8.dp)) {
-        Icon(icon, null)
-        Spacer(Modifier.width(6.dp))
-        Text(label)
+    FilledTonalButton(onClick, modifier, contentPadding = PaddingValues(4.dp)) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(icon, null)
+            Text(label, style = MaterialTheme.typography.labelSmall)
+        }
     }
 }
 
 @Composable
-private fun Field(value: String, label: String, lines: Int = 1, onChange: (String) -> Unit) {
+private fun Field(value: String, label: String, lines: Int = 1, hint: String? = null, onChange: (String) -> Unit) {
     OutlinedTextField(value, onChange, Modifier.fillMaxWidth(), label = { Text(label) },
-        singleLine = lines == 1, minLines = lines)
+        supportingText = if (hint == null) null else { { Text(hint) } }, singleLine = lines == 1, minLines = lines)
 }
 
 @Composable
-private fun Picture(name: String) {
+private fun Picture(name: String, onClick: () -> Unit) {
     val c = LocalContext.current
-    val bmp = remember(name) {
-        BitmapFactory.decodeFile(File(c.filesDir, name).path, BitmapFactory.Options().apply { inSampleSize = 2 })?.asImageBitmap()
+    // Small thumbnail decoded off the UI thread, so long photo books stay smooth
+    val bmp by produceState<ImageBitmap?>(null, name) {
+        value = withContext(Dispatchers.IO) {
+            BitmapFactory.decodeFile(File(c.filesDir, name).path, BitmapFactory.Options().apply { inSampleSize = 4 })?.asImageBitmap()
+        }
     }
-    bmp?.let { Image(it, null, Modifier.fillMaxWidth().heightIn(max = 220.dp), contentScale = ContentScale.Fit) }
+    Box(Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 220.dp).clickable(onClick = onClick)) {
+        bmp?.let { Image(it, "Ver foto", Modifier.fillMaxWidth(), contentScale = ContentScale.Fit) }
+    }
 }
