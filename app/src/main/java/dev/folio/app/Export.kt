@@ -13,6 +13,9 @@ import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.UUID
 import java.util.zip.*
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 private val SIZES = listOf(595 to 842, 420 to 595, 612 to 792) // A4, A5, Letter (points)
 private val PIXELS = intArrayOf(800, 1200, 1800)
@@ -27,6 +30,7 @@ private fun span(s: String) = s.xml()
     .replace(Regex("""\*\*(.+?)\*\*"""), "<b>$1</b>")
     .replace(Regex("""\*(?=\S)(.+?)(?<=\S)\*"""), "<i>$1</i>")
     .replace(Regex("""~~(.+?)~~"""), "<s>$1</s>")
+    .replace(Regex("""__(.+?)__"""), "<u>$1</u>")
     .replace(Regex("""==(.+?)=="""), "<span style=\"background-color:#FFF59D\">$1</span>")
     .replace(Regex("""\{(rojo|azul|verde):(.+?)\}""")) {
         val hex = mapOf("rojo" to "#C62828", "azul" to "#1565C0", "verde" to "#2E7D32")[it.groupValues[1]]
@@ -63,7 +67,42 @@ private fun scaled(c: Context, name: String, max: Int): Bitmap? {
     return if (k >= 1f) b else Bitmap.createScaledBitmap(b, maxOf(1, (b.width * k).toInt()), maxOf(1, (b.height * k).toInt()), true)
 }
 
-fun writePdf(c: Context, d: Doc, out: OutputStream) {
+// Outlines in a 100x60 box, shared by PDF and EPUB
+val SHAPES = mapOf(
+    "Rectángulo" to "5,5 95,5 95,55 5,55",
+    "Óvalo" to (0..36).joinToString(" ") { "${50 + 45 * cos(it * PI / 18)},${30 + 25 * sin(it * PI / 18)}" },
+    "Triángulo" to "50,5 95,55 5,55",
+    "Rombo" to "50,3 95,30 50,57 5,30",
+    "Flecha" to "5,22 65,22 65,5 95,30 65,55 65,38 5,38",
+    "Línea" to "5,30 95,30")
+private val PAPER = listOf("#FFFFFF", "#FFF8E7", "#F4ECD8", "#EEF1F5")
+private val INK = listOf("#000000", "#23408E", "#8E2323", "#1E5B3A")
+var emptyPages = listOf<Int>()
+
+private fun points(name: String) = (SHAPES[name] ?: SHAPES.getValue("Rectángulo")).split(' ')
+    .map { p -> p.split(',').let { it[0].toFloat() to it[1].toFloat() } }
+
+// "1-3,5" -> pages 1, 2, 3 and 5; blank means all
+private fun wanted(spec: String, n: Int) = spec.isBlank() || spec.split(',').any { part ->
+    val r = part.split('-').map { it.trim().toIntOrNull() }
+    val from = r.first()
+    from != null && n >= from && n <= (r.last() ?: from)
+}
+
+fun writePdf(c: Context, d: Doc, out: OutputStream, tick: (Float) -> Unit = {}) {
+    val found = mutableListOf<Pair<String, Int>>()
+    // The index needs chapter page numbers, so a first pass collects them
+    if (d.style.index) build(c, d, emptyList(), found) { tick(0f) }.close()
+    val pdf = build(c, d, found.toList(), mutableListOf(), tick)
+    try {
+        tick(1f)
+        pdf.writeTo(out)
+    } finally {
+        pdf.close()
+    }
+}
+
+private fun build(c: Context, d: Doc, toc: List<Pair<String, Int>>, found: MutableList<Pair<String, Int>>, tick: (Float) -> Unit): PdfDocument {
     val s = d.style
     val (a, b) = SIZES[s.page]
     val pw = if (s.landscape) b else a
@@ -71,36 +110,58 @@ fun writePdf(c: Context, d: Doc, out: OutputStream) {
     val m = s.margin
     val width = pw - 2 * m
     val bottom = ph - m
-    val face = listOf(Typeface.SERIF, Typeface.SANS_SERIF, Typeface.MONOSPACE)[s.font]
+    val faces = listOf(Typeface.SERIF, Typeface.SANS_SERIF, Typeface.MONOSPACE)
+    val face = faces[s.font]
+    var bf = -1
+    var bs = 1f
     val pdf = PdfDocument()
     var n = 0
     var page: PdfDocument.Page? = null
     var y = m
     val small = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 9f; color = Color.GRAY; textAlign = Paint.Align.CENTER }
     val rule = Paint().apply { color = Color.GRAY; style = Paint.Style.STROKE; strokeWidth = 0.7f }
+    var used = false
+    val blank = mutableListOf<Int>()
     fun finish() {
-        page?.let { if (n > 1) it.canvas.drawText("$n", pw / 2f, ph - m / 2, small); pdf.finishPage(it) }
+        if (n > 1 && !used) blank.add(n)
+        page?.let {
+            if (n > 1) {
+                it.canvas.drawText(s.header, pw / 2f, m / 2, small)
+                it.canvas.drawText(listOf(s.footer, "$n").filter(String::isNotBlank).joinToString("  ·  "), pw / 2f, ph - m / 2, small)
+            }
+            pdf.finishPage(it)
+        }
         page = null
     }
     fun newPage() {
         finish()
-        page = pdf.startPage(PdfDocument.PageInfo.Builder(pw, ph, ++n).create())
+        n++
+        used = false
+        page = if (wanted(s.pages, n)) pdf.startPage(PdfDocument.PageInfo.Builder(pw, ph, n).create()) else null
+        page?.canvas?.drawColor(Color.parseColor(PAPER[s.paper]))
         y = m
     }
-    fun canvas() = page!!.canvas
+    val skip = Picture().beginRecording(pw, ph) // pages left out are drawn nowhere
+    fun canvas(): Canvas {
+        used = true
+        return page?.canvas ?: skip
+    }
     fun paint(size: Float, type: Int = Typeface.NORMAL) = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = size
-        typeface = Typeface.create(face, type)
+        textSize = size * bs
+        typeface = Typeface.create(if (bf < 0) face else faces[bf], type)
+        if (type == Typeface.BOLD) color = Color.parseColor(INK[s.ink])
         linkColor = Color.BLUE
     }
-    fun layout(t: CharSequence, p: TextPaint, w: Float, justify: Boolean = false) =
+    fun layout(t: CharSequence, p: TextPaint, w: Float, justify: Boolean = false, al: Int = 0) =
         StaticLayout.Builder.obtain(t, 0, t.length, p, w.toInt())
             .setLineSpacing(0f, s.spacing)
+            .setAlignment(listOf(Layout.Alignment.ALIGN_NORMAL, Layout.Alignment.ALIGN_CENTER, Layout.Alignment.ALIGN_OPPOSITE)[al])
             .setJustificationMode(if (justify) Layout.JUSTIFICATION_MODE_INTER_WORD else Layout.JUSTIFICATION_MODE_NONE)
             .build()
+    var al = 0
     fun text(t: CharSequence, p: TextPaint, indent: Float = 0f, justify: Boolean = s.justify) {
         if (t.isBlank()) return
-        val l = layout(t, p, width - indent, justify)
+        val l = layout(t, p, width - indent, justify && al == 0, al)
         var first = 0
         while (first < l.lineCount) {
             val top = l.getLineTop(first)
@@ -174,10 +235,22 @@ fun writePdf(c: Context, d: Doc, out: OutputStream) {
     if (d.cover.isNotEmpty()) image(d.cover, 1f, 1, (bottom - m) * 0.65f) else y = ph * 0.3f
     text(d.title.ifBlank { "Sin título" }, paint(s.size * 2.4f, Typeface.BOLD), justify = false)
     text(d.author, paint(s.size * 1.25f), justify = false)
+    val lineH = s.size * 2
+    val chunks = toc.chunked(maxOf(1, ((bottom - m) / lineH).toInt() - 3))
+    for (chunk in chunks) {
+        newPage()
+        text("Índice", paint(s.size * 1.8f, Typeface.BOLD), justify = false)
+        for ((name, num) in chunk) {
+            canvas().drawText(name.take(45), m, y + s.size, paint(s.size))
+            canvas().drawText("${num + chunks.size}", pw - m - 20, y + s.size, paint(s.size))
+            y += lineH
+        }
+    }
     if (d.blocks.isNotEmpty()) newPage()
-    for (bl in d.blocks) when (bl.kind.also { if (it != Kind.IMAGE) slot = 0 }) {
+    for (bl in d.blocks) when (bl.kind.also { al = bl.textAlign; bf = bl.font; bs = bl.scale; tick(d.blocks.indexOf(bl) / d.blocks.size.toFloat()); if (it != Kind.IMAGE) slot = 0 }) {
         Kind.CHAPTER -> {
             if (y > m) newPage()
+            found.add(bl.value to n)
             text(bl.value, paint(s.size * 1.8f, Typeface.BOLD), justify = false)
         }
         Kind.SUBTITLE -> text(bl.value, paint(s.size * 1.35f, Typeface.BOLD), justify = false)
@@ -190,17 +263,42 @@ fun writePdf(c: Context, d: Doc, out: OutputStream) {
             canvas().drawLine(pw * 0.4f, y + 8, pw * 0.6f, y + 8, rule)
             y += 24
         }
+        Kind.SHAPE -> {
+            val w = width * bl.width
+            val h = w * 0.6f
+            if (y + h > bottom) newPage()
+            val x = m + (width - w) * bl.align / 2
+            val path = Path()
+            points(bl.value).forEachIndexed { i, (px, py) ->
+                if (i == 0) path.moveTo(x + px * w / 100, y + py * w / 100) else path.lineTo(x + px * w / 100, y + py * w / 100)
+            }
+            if (bl.value != "Línea") path.close()
+            canvas().drawPath(path, rule)
+            y += h + s.size
+        }
+        Kind.BOX -> {
+            val l = layout(rich(md(bl.value)), paint(s.size), width - 20)
+            val h = l.height + 20
+            if (y + h > bottom) newPage()
+            val cv = canvas()
+            cv.drawRoundRect(m, y, m + width, y + h, 8f, 8f, rule)
+            cv.save()
+            cv.translate(m + 10, y + 10)
+            l.draw(cv)
+            cv.restore()
+            y += h + s.size
+        }
         Kind.BREAK -> { if (y > m) newPage() }
     }
     finish()
-    pdf.writeTo(out)
-    pdf.close()
+    emptyPages = blank
+    return pdf
 }
 
 private fun xhtml(title: String, body: String) = """<?xml version="1.0" encoding="utf-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>${title.xml()}</title><link rel="stylesheet" href="style.css"/></head><body>$body</body></html>"""
 
-fun writeEpub(c: Context, d: Doc, out: OutputStream) {
+fun writeEpub(c: Context, d: Doc, out: OutputStream, tick: (Float) -> Unit = {}) {
     val s = d.style
     ZipOutputStream(out).use { zip ->
         fun put(name: String, data: ByteArray) { zip.putNextEntry(ZipEntry(name)); zip.write(data); zip.closeEntry() }
@@ -219,7 +317,7 @@ fun writeEpub(c: Context, d: Doc, out: OutputStream) {
         txt("META-INF/container.xml", """<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>""")
         val face = listOf("serif", "sans-serif", "monospace")[s.font]
         val align = if (s.justify) "justify" else "left"
-        txt("OEBPS/style.css", "body{font-family:$face;line-height:${s.spacing}}p{text-align:$align}h1{text-align:center}img{max-width:100%;height:auto}table{border-collapse:collapse;width:100%}td,th{border:1px solid #888;padding:4px}blockquote{border-left:3px solid #888;margin-left:0;padding-left:1em;font-style:italic}")
+        txt("OEBPS/style.css", "body{font-family:$face;line-height:${s.spacing}}body{text-align:$align;background:${PAPER[s.paper]}}h1,h2{color:${INK[s.ink]}}h1{text-align:center}img{max-width:100%;height:auto}table{border-collapse:collapse;width:100%}td,th{border:1px solid #888;padding:4px}blockquote{border-left:3px solid #888;margin-left:0;padding-left:1em;font-style:italic}")
 
         val title = d.title.ifBlank { "Sin título" }
         // A null title continues a chapter after a page break and stays out of the index
@@ -227,7 +325,7 @@ fun writeEpub(c: Context, d: Doc, out: OutputStream) {
         for (b in d.blocks) {
             if (b.kind == Kind.CHAPTER) sections += b.value.ifBlank { "Capítulo" } to StringBuilder()
             else if (b.kind == Kind.BREAK || sections.isEmpty()) sections += (if (sections.isEmpty()) title else null) to StringBuilder()
-            sections.last().second.append(when (b.kind) {
+            val html = when (b.kind) {
                 Kind.CHAPTER -> "<h1>${b.value.xml()}</h1>"
                 Kind.SUBTITLE -> "<h2>${b.value.xml()}</h2>"
                 Kind.TEXT -> md(b.value)
@@ -238,8 +336,18 @@ fun writeEpub(c: Context, d: Doc, out: OutputStream) {
                 }
                 Kind.IMAGE -> "<div style=\"text-align:${listOf("left", "center", "right")[b.align]}\"><img src=\"${b.value}\" style=\"width:${(b.width * 100).toInt()}%\" alt=\"\"/></div>"
                 Kind.SEPARATOR -> "<hr/>"
+                Kind.SHAPE -> {
+                    val tag = if (b.value == "Línea") "polyline" else "polygon"
+                    "<div style=\"text-align:${listOf("left", "center", "right")[b.align]}\"><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 60\" width=\"${(b.width * 100).toInt()}%\"><$tag points=\"${SHAPES[b.value] ?: SHAPES.getValue("Rectángulo")}\" fill=\"none\" stroke=\"#555\"/></svg></div>"
+                }
+                Kind.BOX -> "<div style=\"border:1px solid #888;border-radius:8px;padding:0 1em\">${md(b.value)}</div>"
                 Kind.BREAK -> ""
-            })
+            }
+            val css = listOfNotNull(
+                listOf(null, "text-align:center", "text-align:right")[b.textAlign],
+                if (b.font < 0) null else "font-family:" + listOf("serif", "sans-serif", "monospace")[b.font],
+                if (b.scale == 1f) null else "font-size:${b.scale}em").joinToString(";")
+            sections.last().second.append(if (css.isEmpty()) html else "<div style=\"$css\">$html</div>")
         }
         val cover = if (d.cover.isEmpty()) "" else "<div><img src=\"${d.cover}\" alt=\"Portada\"/></div>"
         val pages = listOf<Pair<String?, String>>(title to "$cover<h1>${title.xml()}</h1><p>${d.author.xml()}</p>") +
@@ -248,7 +356,8 @@ fun writeEpub(c: Context, d: Doc, out: OutputStream) {
 
         val images = (d.blocks.filter { it.kind == Kind.IMAGE }.map { it.value } + d.cover)
             .filter { it.isNotEmpty() }.distinct()
-        images.forEach { name ->
+        images.forEachIndexed { i, name ->
+            tick(i / images.size.toFloat())
             val bmp = scaled(c, name, PIXELS[s.quality]) ?: error("Falta una imagen")
             zip.putNextEntry(ZipEntry("OEBPS/$name"))
             bmp.compress(Bitmap.CompressFormat.JPEG, QUALITY[s.quality], zip)
@@ -259,13 +368,13 @@ fun writeEpub(c: Context, d: Doc, out: OutputStream) {
             pages.indices.filter { pages[it].first != null }
                 .joinToString("") { "<li><a href=\"c$it.xhtml\">${pages[it].first.orEmpty().xml()}</a></li>" } + "</ol></nav>"))
 
-        val items = pages.indices.joinToString("") { "<item id=\"c$it\" href=\"c$it.xhtml\" media-type=\"application/xhtml+xml\"/>" } +
+        val items = pages.indices.joinToString("") { "<item id=\"c$it\" href=\"c$it.xhtml\" media-type=\"application/xhtml+xml\"${if ("<svg" in pages[it].second) " properties=\"svg\"" else ""}/>" } +
             images.withIndex().joinToString("") { (i, f) ->
                 val props = if (f == d.cover) " properties=\"cover-image\"" else ""
                 "<item id=\"i$i\" href=\"$f\" media-type=\"image/jpeg\"$props/>"
             }
         val spine = pages.indices.joinToString("") { "<itemref idref=\"c$it\"/>" }
         txt("OEBPS/content.opf", """<?xml version="1.0" encoding="utf-8"?>
-<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">urn:uuid:${UUID.randomUUID()}</dc:identifier><dc:title>${title.xml()}</dc:title><dc:language>es</dc:language><dc:creator>${d.author.ifBlank { "Anónimo" }.xml()}</dc:creator><meta property="dcterms:modified">${Instant.now().truncatedTo(ChronoUnit.SECONDS)}</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="css" href="style.css" media-type="text/css"/>$items</manifest><spine>$spine</spine></package>""")
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">urn:uuid:${UUID.randomUUID()}</dc:identifier><dc:title>${title.xml()}</dc:title><dc:language>${d.lang.ifBlank { "es" }.xml()}</dc:language>${if (d.desc.isBlank()) "" else "<dc:description>${d.desc.xml()}</dc:description>"}<dc:creator>${d.author.ifBlank { "Anónimo" }.xml()}</dc:creator><meta property="dcterms:modified">${Instant.now().truncatedTo(ChronoUnit.SECONDS)}</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="css" href="style.css" media-type="text/css"/>$items</manifest><spine>$spine</spine></package>""")
     }
 }

@@ -10,6 +10,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
 import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
 import androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia
+import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
 import androidx.compose.foundation.clickable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -86,10 +87,19 @@ private fun Editor(vm: Vm) {
     val pickCover = rememberLauncherForActivityResult(PickVisualMedia()) { it?.let { u -> vm.addImage(u, true) } }
     val pdf = rememberLauncherForActivityResult(CreateDocument("application/pdf")) { it?.let { u -> vm.export(u, ::writePdf) } }
     val epub = rememberLauncherForActivityResult(CreateDocument("application/epub+zip")) { it?.let { u -> vm.export(u, ::writeEpub) } }
+    val zip = rememberLauncherForActivityResult(CreateDocument("application/zip")) { it?.let { u -> vm.export(u, ::backup) } }
     val onlyImages = PickVisualMediaRequest(PickVisualMedia.ImageOnly)
     val file = d.title.ifBlank { "libro" }.replace(Regex("""[\\/:*?"<>|]"""), "_")
 
     LaunchedEffect(vm.message) { vm.message?.let { snack.showSnackbar(it); vm.message = null } }
+    val context = LocalContext.current
+    LaunchedEffect(vm.saved) {
+        vm.saved?.let { uri ->
+            val r = snack.showSnackbar("Archivo guardado", "Compartir", duration = SnackbarDuration.Long)
+            if (r == SnackbarResult.ActionPerformed) share(context, uri)
+            vm.saved = null
+        }
+    }
     var count by remember { mutableIntStateOf(d.blocks.size) }
     LaunchedEffect(d.blocks.size) {
         if (d.blocks.size > count) list.animateScrollToItem(d.blocks.size)
@@ -112,13 +122,14 @@ private fun Editor(vm: Vm) {
 
     var format by remember { mutableStateOf<Marker?>(null) }
     var zoom by remember { mutableStateOf<String?>(null) }
-    var confirmNew by remember { mutableStateOf(false) }
+    var library by remember { mutableStateOf(false) }
+    val importer = rememberLauncherForActivityResult(OpenDocument()) { it?.let { u -> vm.importFile(u); library = false } }
     val pickAlbum = rememberLauncherForActivityResult(PickMultipleVisualMedia(30)) { vm.addAlbum(it) { preview = true } }
     zoom?.let { name -> PhotoViewer(name) { zoom = null } }
-    if (confirmNew) AlertDialog(onDismissRequest = { confirmNew = false },
-        title = { Text("¿Nuevo libro?") }, text = { Text("Se cierra el libro actual. Expórtalo antes si lo quieres.") },
-        confirmButton = { TextButton({ vm.reset(); confirmNew = false }) { Text("Crear") } },
-        dismissButton = { TextButton({ confirmNew = false }) { Text("Cancelar") } })
+    if (library) Library(vm, { importer.launch(arrayOf("*/*")) }) { library = false }
+
+    var epubPreview by remember { mutableStateOf(false) }
+    if (epubPreview) EpubPreview(d) { epubPreview = false }
 
     Scaffold(
         modifier = Modifier.imePadding(),
@@ -129,12 +140,17 @@ private fun Editor(vm: Vm) {
                     Text("Folio", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium,
                         fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold)
                     IconButton({ settings = true }) { Icon(Ico.tune, "Formato") }
-                    IconButton({ preview = true }) { Icon(Ico.eye, "Vista previa") }
-                    Menu(listOf("PDF" to { pdf.launch("$file.pdf") }, "EPUB" to { epub.launch("$file.epub") })) { open ->
+                    Menu(listOf("Vista PDF" to { preview = true }, "Vista EPUB" to { epubPreview = true })) { open ->
+                        IconButton(open) { Icon(Ico.eye, "Vista previa") }
+                    }
+                    Menu(listOf("PDF" to { pdf.launch("$file.pdf") }, "EPUB" to { epub.launch("$file.epub") }, "Respaldo .zip" to { zip.launch("$file.zip") })) { open ->
                         Button(open, enabled = !vm.busy) { Icon(Ico.pdf, null); Text(" Exportar") }
                     }
                 }
-                if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (vm.busy) Row(verticalAlignment = Alignment.CenterVertically) {
+                    LinearProgressIndicator({ vm.progress }, Modifier.weight(1f))
+                    TextButton({ vm.cancel() }) { Text("Cancelar") }
+                }
             }
         },
         bottomBar = {
@@ -146,7 +162,7 @@ private fun Editor(vm: Vm) {
                     Tool(Ico.chapter, "Capítulo", Modifier.weight(1f)) { vm.add(Kind.CHAPTER) }
                     Tool(Ico.text, "Texto", Modifier.weight(1f)) { vm.add(Kind.TEXT) }
                     Tool(Ico.image, "Imagen", Modifier.weight(1f)) { pickImage.launch(onlyImages) }
-                    Menu(listOf(Kind.SUBTITLE, Kind.QUOTE, Kind.TABLE, Kind.SEPARATOR, Kind.BREAK)
+                    Menu(listOf(Kind.SUBTITLE, Kind.QUOTE, Kind.TABLE, Kind.SEPARATOR, Kind.BREAK, Kind.SHAPE, Kind.BOX)
                         .map { k -> k.label to { vm.add(k) } } + ("Álbum de fotos" to { pickAlbum.launch(onlyImages) }), Modifier.weight(1f)) { open ->
                         Tool(Ico.more, "Más", Modifier.fillMaxWidth(), open)
                     }
@@ -161,12 +177,14 @@ private fun Editor(vm: Vm) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Field(d.title, "Título del libro") { v -> vm.edit { it.copy(title = v) } }
                         Field(d.author, "Autor") { v -> vm.edit { it.copy(author = v) } }
+                        Field(d.desc, "Descripción (EPUB)") { v -> vm.edit { it.copy(desc = v) } }
+                        Field(d.lang, "Idioma: es, en, fr, pt…") { v -> vm.edit { it.copy(lang = v) } }
                         if (d.cover.isNotEmpty()) Picture(d.cover) { zoom = d.cover }
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             OutlinedButton({ pickCover.launch(onlyImages) }) { Text(if (d.cover.isEmpty()) "Añadir portada" else "Cambiar") }
                             if (d.cover.isNotEmpty()) TextButton({ vm.edit { it.copy(cover = "") } }) { Text("Quitar") }
                             Spacer(Modifier.weight(1f))
-                            TextButton({ confirmNew = true }) { Text("Nuevo libro") }
+                            TextButton({ library = true }) { Text("Mis libros") }
                         }
                     }
                 }
@@ -178,9 +196,19 @@ private fun Editor(vm: Vm) {
                         when (b.kind) {
                             Kind.CHAPTER, Kind.SUBTITLE -> Field(b.value, b.kind.label) { vm.update(b.id, it) }
                             Kind.TEXT, Kind.QUOTE -> RichField(b.value, b.kind.label, { format = it }) { vm.update(b.id, it) }
-                            Kind.TABLE -> Field(b.value, b.kind.label, 3, "Una fila por línea, celdas separadas por |") { vm.update(b.id, it) }
+                            Kind.TABLE -> {
+                                Field(b.value, b.kind.label, 3, "Una fila por línea, celdas separadas por |") { vm.update(b.id, it) }
+                                TableTools(b.value) { vm.update(b.id, it) }
+                            }
                             Kind.IMAGE -> {
                                 Picture(b.value) { zoom = b.value }
+                                ImageOptions(b) { vm.replace(it) }
+                            }
+                            Kind.BOX -> Field(b.value, b.kind.label, 3) { vm.update(b.id, it) }
+                            Kind.SHAPE -> {
+                                Menu(SHAPES.keys.map { n -> n to { vm.update(b.id, n) } }) { open ->
+                                    OutlinedButton(open) { Text(b.value.ifBlank { "Rectángulo" }) }
+                                }
                                 ImageOptions(b) { vm.replace(it) }
                             }
                             Kind.SEPARATOR, Kind.BREAK -> Text(b.kind.label, Modifier.padding(8.dp))
@@ -190,6 +218,11 @@ private fun Editor(vm: Vm) {
                             if (b.kind in texts) Menu(texts.map { k -> k.label to { format = null; vm.replace(b.copy(kind = k)) } }) { open ->
                                 TextButton(open) { Text("${b.kind.label} ▾") }
                             }
+                            if (b.kind in texts) Menu(
+                                listOf("Alineación normal" to 0, "Centrado" to 1, "Derecha" to 2).map { (l, v) -> l to { vm.replace(b.copy(textAlign = v)) } } +
+                                    listOf("Fuente del libro" to -1, "Serif" to 0, "Sans" to 1, "Mono" to 2).map { (l, v) -> l to { vm.replace(b.copy(font = v)) } } +
+                                    listOf("Letra pequeña" to 0.85f, "Letra normal" to 1f, "Letra grande" to 1.3f, "Letra enorme" to 1.7f).map { (l, v) -> l to { vm.replace(b.copy(scale = v)) } }
+                            ) { open -> TextButton(open) { Text("Aa") } }
                             Spacer(Modifier.weight(1f))
                             IconButton({ vm.move(i, -1) }, enabled = i > 0) { Icon(Ico.up, "Subir") }
                             IconButton({ vm.move(i, 1) }, enabled = i < d.blocks.lastIndex) { Icon(Ico.down, "Bajar") }
